@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.20.0](https://github.com/career-ops-hq/career-ops/compare/web-v0.19.0...web-v0.20.0) (2026-12-03)
+
+
+### Features
+
+* **attach-pdf:** attach a CV made outside career-ops to its tracker row ([#8066](https://github.com/career-ops-hq/career-ops/issues/8066)) ([8f2ee19](https://github.com/career-ops-hq/career-ops/commit/8f2ee198bd183eef4c8fc8ff674eb96f41c451ba))
+* **web/inbox:** warn on rows below your target seniority or outside your authorized regions ([#4184](https://github.com/career-ops-hq/career-ops/issues/4184)) ([9d29e1a](https://github.com/career-ops-hq/career-ops/commit/9d29e1a2a15aaebd7fc37b496e7483841469495e))
+* **web:** hide closed postings from the pipeline tracker tabs ([#8143](https://github.com/career-ops-hq/career-ops/issues/8143)) ([ec56737](https://github.com/career-ops-hq/career-ops/commit/ec567370f24b493dbfb20411d01d247a81577667))
+
+
+### Bug Fixes
+
+* **web:** company fallback no longer serves another report's numbered CV ([#8201](https://github.com/career-ops-hq/career-ops/issues/8201)) ([1fe56a0](https://github.com/career-ops-hq/career-ops/commit/1fe56a092a9b3f3ab82850ffa714b1af7f7a268c))
+* **web:** survive a markdown code fence around the cv-json envelope ([#8332](https://github.com/career-ops-hq/career-ops/issues/8332)) ([1fa4168](https://github.com/career-ops-hq/career-ops/commit/1fa41688b5934b02e9d3e4562b04fb7f67e04257))
+
 ## [0.19.0](https://github.com/career-ops-hq/career-ops/compare/web-v0.18.0...web-v0.19.0) (2026-12-01)
 
 
