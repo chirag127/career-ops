@@ -122,6 +122,7 @@ STATE_LOCK_FLOCK_FILE="$BATCH_DIR/.batch-state.flock"
 STATE_LOCK_FLOCK=0
 STATE_LOCK_TIMEOUT_SECONDS=30
 MAIN_PID="${BASHPID:-$$}"
+OFFER_CLAIMS_FILE=""
 
 # Defaults
 PARALLEL=""
@@ -481,6 +482,7 @@ release_lock() {
   # A run that exits while replacing a stale lock must not leave its guard.
   release_lock_guard
   rm -f "$LOCK_TEMP_FILE"
+  [[ -z "${OFFER_CLAIMS_FILE:-}" ]] || rm -f "$OFFER_CLAIMS_FILE"
   # Stop the painter this run started. A copied runner in a fixture has no
   # lib/pdf-server.mjs, and a run that never painted has no pid file. Either
   # miss must not fail the batch.
@@ -1897,11 +1899,46 @@ blacklist_hold_line() {
   ' "$PROJECT_DIR" "$3" "$1" "$2"
 }
 
+# Claims last for this run only: a cut-off processing row is still resumable
+# next time, but no second occurrence may quarantine or replay this attempt.
+claim_offer_unlocked() {
+  local status
+  status=$(get_status "$1") || return 1
+  case "$status" in completed|skipped|needs_confirmation) return 4 ;; esac
+  if grep -qxF -- "$1" "$OFFER_CLAIMS_FILE"; then return 4; fi
+  printf '%s\n' "$1" >> "$OFFER_CLAIMS_FILE"
+}
+
+# Keep identical input rows once, but never choose between conflicting records
+# with the same id. Validate the entire queue before applying scope or limit.
+unique_input_rows() {
+  awk -F'\t' '
+    { sub(/\r$/, "") }
+    $1 == "id" || $1 !~ /^[0-9]+$/ || $2 == "" { next }
+    $1 in rows {
+      if (rows[$1] != $0) {
+        printf "ERROR: conflicting duplicate input records for offer #%s; give each offer a unique id.\n", $1 > "/dev/stderr"
+        exit 1
+      }
+      next
+    }
+    { rows[$1] = $0; print }
+  ' "$INPUT_FILE"
+}
+
 # Process a single offer
 process_offer() {
   trap stop_offer INT TERM HUP
   local id="$1" url="$2" source="$3" notes="$4"
   WORKER_CLI_FAILED=false
+
+  local claim_rc=0
+  run_with_state_lock claim_offer_unlocked "$id" || claim_rc=$?
+  if (( claim_rc == 4 )); then
+    echo "SKIP #$id: already claimed or finished"
+    return 0
+  fi
+  (( claim_rc == 0 )) || return 1
 
   local taken_out_line="SKIP #$id: no longer in batch-input.tsv with this id and link ($url)"
   if taken_out "$id" "$url"; then
@@ -3041,7 +3078,6 @@ unstarted_offer_holding_merge() {
   local id report_num tsv
   for id in "$@"; do
     case "$(get_status "$id")" in
-      # The input can list an id twice, so this run may have finished it.
       none|completed|skipped) continue ;;
       processing|rate_limited) echo "$id"; return 0 ;;
     esac
@@ -3332,8 +3368,12 @@ main() {
 
   resolve_worker_model
 
+  local input_rows
+  input_rows=$(unique_input_rows) || return 1
+
   if [[ "$DRY_RUN" == "false" ]]; then
     acquire_lock
+    OFFER_CLAIMS_FILE=$(mktemp "$BATCH_DIR/.batch-offer-claims.XXXXXX")
     rm -f "$PAUSE_FILE" "$THROTTLE_FILE"
     select_state_lock
     # Not in a dry run: that one holds no lock, so it must not touch the file.
@@ -3344,7 +3384,7 @@ main() {
 
   # Count input offers (skip header, ignore blank lines)
   local total_input
-  total_input=$(tail -n +2 "$INPUT_FILE" | grep -c '[^[:space:]]' 2>/dev/null || true)
+  total_input=$(printf '%s\n' "$input_rows" | grep -c '[^[:space:]]' 2>/dev/null || true)
   total_input="${total_input:-0}"
 
   if (( total_input == 0 )); then
@@ -3458,7 +3498,7 @@ main() {
     pending_urls+=("$url")
     pending_sources+=("$source")
     pending_notes+=("$notes")
-  done < "$INPUT_FILE"
+  done <<< "$input_rows"
 
   local pending_count=${#pending_ids[@]}
 
