@@ -13,6 +13,41 @@ const loop = source.slice(source.indexOf('  local exit_code=0\n  local terminal_
 assert.match(functions, /rate_limit_delay\(\)/);
 assert.match(loop, /retry_delay=\$\(rate_limit_delay/);
 
+// These integrations are already fixture stand-ins. Run them in Bash instead
+// of starting Node for each reservation/release/merge: Git Bash process startup
+// dominates the offline multi-offer cases on Windows. JSON parsing still uses
+// real Node, and all scheduling, claims, state locks and retry code stays real.
+const integrationStubs = String.raw`
+node() {
+  case "$1" in
+    */reserve-report-num.mjs)
+      [[ " $* " != *" --release "* ]] || return 0
+      local n=0
+      [[ ! -f report-counter ]] || read -r n < report-counter || true
+      n=$((n + 1))
+      printf '%s\n' "$n" > report-counter
+      printf '%03d\n' "$n"
+      ;;
+    */merge-tracker.mjs)
+      local f names=""
+      for f in batch/tracker-additions/*.tsv; do
+        [[ -f "$f" ]] || continue
+        names+="${'${'}names:+ }${'${'}f##*/}"
+      done
+      printf 'merge sees: %s\n' "$names"
+      ;;
+    */reconcile-pipeline.mjs|*/verify-pipeline.mjs) return 0 ;;
+    *) command node "$@" ;;
+  esac
+}
+# Prefetch is outside these scheduling/backoff cases. Do not start a missing
+# egress checker and HTML parser just to rediscover that no JD was fetched.
+command() {
+  if [[ "$#" == 2 && "$1" == -v && "$2" == curl ]]; then return 1; fi
+  builtin command "$@"
+}
+`;
+
 // Execute the actual shell helper/retry loop, with only external workers,
 // sleeping and state I/O stubbed. No real provider calls or wall-clock waits.
 function fixture(run) {
@@ -265,7 +300,8 @@ test('full runner resumes persisted retries and schedules paused rows only with 
         printf 'SLEEP:%s\n' "$1"
         cp batch/batch-state.tsv sleeping-state.tsv
       }
-      source batch/batch-runner.sh --model fixture ${resume ? '--resume-paused' : ''}`);
+      ${integrationStubs}
+      source batch/batch-runner.sh --model fixture --parallel 1 --worker-timeout 0 --skip-pdf ${resume ? '--resume-paused' : ''}`);
     const calls = readFileSync(join(dir, 'calls.log'), 'utf8').trim();
     if (!scheduled) {
       assert.equal(calls, '');
@@ -346,8 +382,9 @@ test('three offers in a row failing in the worker CLI stop the run; the rest sta
       # sleep is stubbed, so the worker-timeout watchdog would count its
       # seconds in no time; --worker-timeout 0 turns it off.
       sleep() { :; }
+      ${integrationStubs}
       ${setup}
-      source batch/batch-runner.sh --model fixture --worker-timeout 0 ${args}`);
+      source batch/batch-runner.sh --model fixture --worker-timeout 0 --skip-pdf ${args}`);
     const calls = readFileSync(join(dir, 'calls.log'), 'utf8').trim().split('\n').filter(Boolean).length;
     const rows = readFileSync(stateFile, 'utf8').trim().split('\n').slice(1).map(l => l.split('\t'));
     return { output, calls, rows };
@@ -463,29 +500,40 @@ test('three offers in a row failing in the worker CLI stop the run; the rest sta
   assert.match(rowless.output, /=== Stopped:[\s\S]*^merge sees: 6\.tsv$/m, rowless.output);
   assert.doesNotMatch(rowless.output, /Results not merged yet/);
 
-  // The input lists offer 1 twice. The run finishes the first copy and stops
-  // before the second, so the result waiting to merge is this run's own.
+  // The input lists offer 1 twice, but it is scheduled once. The last unique
+  // offer fails, so there is nothing left for the streak stop to hold back.
   rmSync(additions, { recursive: true, force: true });
   const twice = run({ ids: [1, 2, 3, 4, 1], acts: ['finish', 'outage', 'outage', 'outage', 'outage'], args: '--parallel 1' });
-  assert.match(twice.output, /=== Stopped:/, twice.output);
+  assert.doesNotMatch(twice.output, /=== Stopped:/, twice.output);
+  assert.equal(twice.calls, 4, twice.output);
   assert.equal(twice.rows.find(r => r[0] === '1')[2], 'completed', twice.output);
   assert.match(twice.output, /^merge sees: 1\.tsv$/m, twice.output);
+}));
 
-  // Here its first copy writes a row, fails and uses up its retries. The limit in
-  // the notice gets the next run to it; the same limit would skip it and merge the row.
-  rmSync(additions, { recursive: true, force: true });
-  mkdirSync(additions, { recursive: true });
-  const spent = run({ ids: [1, 2, 3, 1], acts: ['row', 'outage', 'outage'], args: '--parallel 1 --max-retries 1' });
-  assert.doesNotMatch(spent.output, /merge sees/, spent.output);
-  const limits = [...spent.output.matchAll(/offer #1 was cut off or failed.* with --max-retries (\d+) or higher /g)].map(m => m[1]);
-  assert.deepEqual(limits, ['2', '2'], spent.output);
-  const reached = run({ ids: [1, 2, 3, 1], acts: Array(4).fill('decline'), args: `--parallel 1 --max-retries ${limits[0]}`, state: spent.rows.map(r => r.join('\t')) });
-  assert.match(reached.output, /^merge sees: *$/m, reached.output);
-  assert.deepEqual(readdirSync(additions), [], reached.output);
-
-  // The limit covers every offer the run did not start, not only the named one.
-  const both = run({ ids: [1, 2, 3, 5, 1], acts: Array(3).fill('outage'), args: '--parallel 1 --max-retries 1', state: earlier('processing', ['5.tsv']) });
-  assert.match(both.output, /offer #5 was cut off or failed.* instead of the same command, .* with --max-retries 2 or higher /, both.output);
+// Distinct unstarted IDs preserve the recovery-hint invariant without relying
+// on duplicate scheduling. Execute only the production merge-hold helpers.
+test('bounded recovery hint covers every unstarted offer, not only the named merge blocker', () => fixture(({ dir, invoke }) => {
+  const state = 'id\turl\tstatus\tstarted_at\tcompleted_at\treport_num\tscore\terror\tretries\n'
+    + '5\thttps://example.com/job/5\tprocessing\t-\t-\t905\t-\t-\t1\n'
+    + '6\thttps://example.com/job/6\tfailed\t-\t-\t906\t-\t-\t7\n'
+    + '7\thttps://example.com/job/7\tfailed\t-\t-\t907\t-\t-\t4\n';
+  writeFileSync(join(dir, 'state.tsv'), state);
+  mkdirSync(join(dir, 'tracker'));
+  writeFileSync(join(dir, 'tracker/5.tsv'), 'waiting row\n');
+  const getters = source.slice(source.indexOf('get_status() {'), source.indexOf('# Whether waiting offer'));
+  const holds = source.slice(source.indexOf('unstarted_offer_holding_merge() {'), source.indexOf('# Merge tracker additions into applications.md'));
+  const out = invoke(`${getters}
+${holds}
+STATE_FILE=state.tsv
+TRACKER_DIR=tracker
+MAX_RETRIES=2
+MERGE_HELD_BY=$(unstarted_offer_holding_merge 5 6 7)
+printf 'BLOCKER:%s\\n' "$MERGE_HELD_BY"
+print_merge_held 5 6 7`);
+  assert.match(out, /BLOCKER:5/);
+  assert.match(out, /offer #5 was cut off or failed.*with --max-retries 8 or higher and without --limit, --company, --start-from, --retry-failed or --resume-paused/);
+  assert.equal(readFileSync(join(dir, 'state.tsv'), 'utf8'), state);
+  assert.equal(readFileSync(join(dir, 'tracker/5.tsv'), 'utf8'), 'waiting row\n');
 }));
 
 test('a pause moves the attempt aside before the batch can merge it', () => fixture(ctx => {
